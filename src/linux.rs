@@ -3,7 +3,7 @@
 use futures::stream::TryStreamExt;
 use std::fs;
 use std::fs::Permissions;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::str::FromStr;
@@ -13,8 +13,9 @@ use std::fs::File;
 use std::io::BufRead;
 use std::path::Path;
 
+use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::packet_route::route::RouteMessage;
-use rtnetlink::{Handle, IpVersion, LinkMessageBuilder, LinkUnspec, RouteMessageBuilder, new_connection};
+use rtnetlink::{Handle, LinkMessageBuilder, LinkUnspec, RouteMessageBuilder, RuleMessageBuilder, new_connection};
 
 use cidr::IpCidr;
 
@@ -70,8 +71,8 @@ async fn ip_link_get_index(dev: &str) -> Result<u32> {
 async fn ip_route_add(dest: &IpCidr, dev: &str, table: u32) -> Result<RouteMessage> {
     let index = ip_link_get_index(dev).await?;
     netlink_do(async |handle| {
-        let route = RouteMessageBuilder::<std::net::IpAddr>::new()
-            .destination_prefix(dest.first_address(), dest.network_length())?
+        let route = RouteMessageBuilder::<IpAddr>::new_static()
+            .destination_prefix(dest.first_address(), dest.network_length())
             .table_id(table)
             .output_interface(index)
             .build();
@@ -81,13 +82,9 @@ async fn ip_route_add(dest: &IpCidr, dev: &str, table: u32) -> Result<RouteMessa
     .await
 }
 
-async fn ip_route_flush(table: u32, ip_version: IpVersion) -> Result<()> {
+async fn ip_route_flush(table: u32, ip_family: AddressFamily) -> Result<()> {
     netlink_do(async |handle| {
-        let route = match ip_version {
-            IpVersion::V4 => RouteMessageBuilder::<std::net::Ipv4Addr>::new().table_id(table).build(),
-            IpVersion::V6 => RouteMessageBuilder::<std::net::Ipv6Addr>::new().table_id(table).build(),
-        };
-        let mut routes = handle.route().get(route).execute();
+        let mut routes = handle.route().dump().match_family(ip_family).match_table(table).execute();
 
         while let Some(route) = routes.try_next().await? {
             let msg = route.clone();
@@ -113,16 +110,12 @@ async fn ip_link_set_up(dev: &str) -> Result<()> {
 
 async fn ip_link_del(dev: &str) -> Result<()> {
     let index = ip_link_get_index(dev).await?;
-    netlink_do(async |handle| Ok(handle.link().del(index).execute().await?)).await
+    netlink_do(async |handle| Ok(handle.link().del_ifindex(index).execute().await?)).await
 }
 
-async fn ip_route_show(ip_version: IpVersion, table: u32) -> Result<Vec<RouteMessage>> {
+async fn ip_route_show(ip_family: AddressFamily, table: u32) -> Result<Vec<RouteMessage>> {
     netlink_do(async |handle| {
-        let route = match ip_version {
-            IpVersion::V4 => RouteMessageBuilder::<std::net::Ipv4Addr>::new().table_id(table).build(),
-            IpVersion::V6 => RouteMessageBuilder::<std::net::Ipv6Addr>::new().table_id(table).build(),
-        };
-        let mut routes = handle.route().get(route).execute();
+        let mut routes = handle.route().dump().match_family(ip_family).match_table(table).execute();
         let mut route_messages = Vec::new();
         while let Some(route) = routes.try_next().await? {
             route_messages.push(route);
@@ -163,20 +156,22 @@ async fn ip_route_show(ip_version: IpVersion, table: u32) -> Result<Vec<RouteMes
     .await
 }
 
-async fn ip_rule_add(ip_version: IpVersion, fwmark: u32, table: u32) -> Result<()> {
+async fn ip_rule_add(ip_family: AddressFamily, fwmark: u32, table: u32) -> Result<()> {
     netlink_do(async |handle| {
-        if ip_version == IpVersion::V6 {
-            Ok(handle.rule().add().v6().fw_mark(fwmark).table_id(table).execute().await?)
+        if ip_family == AddressFamily::Inet6 {
+            let rule = RuleMessageBuilder::<Ipv6Addr>::new().fw_mark(fwmark).table_id(table).build();
+            Ok(handle.rule().add(rule).execute().await?)
         } else {
-            Ok(handle.rule().add().v4().fw_mark(fwmark).table_id(table).execute().await?)
+            let rule = RuleMessageBuilder::<Ipv4Addr>::new().fw_mark(fwmark).table_id(table).build();
+            Ok(handle.rule().add(rule).execute().await?)
         }
     })
     .await
 }
 
-async fn ip_rule_del(ip_version: IpVersion, fwmark: u32) -> Result<()> {
+async fn ip_rule_del(ip_family: AddressFamily, fwmark: u32) -> Result<()> {
     netlink_do(async |handle| {
-        let mut rules = handle.rule().get(ip_version.clone()).execute();
+        let mut rules = handle.rule().dump().match_family(ip_family).execute();
         while let Some(rule) = rules.try_next().await? {
             if rule.attributes.iter().any(|nla| {
                 if let rtnetlink::packet_route::rule::RuleAttribute::FwMark(mark) = nla {
@@ -195,8 +190,8 @@ async fn ip_rule_del(ip_version: IpVersion, fwmark: u32) -> Result<()> {
 
 fn route_msg_to_cidr(msg: &rtnetlink::packet_route::route::RouteMessage) -> Result<IpCidr> {
     let mut net_addr: Option<IpAddr> = match msg.header.address_family {
-        rtnetlink::packet_route::AddressFamily::Inet => Some(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
-        rtnetlink::packet_route::AddressFamily::Inet6 => Some(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
+        rtnetlink::packet_route::AddressFamily::Inet => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        rtnetlink::packet_route::AddressFamily::Inet6 => Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
         _ => None,
     };
     let prefix_len = msg.header.destination_prefix_length;
@@ -218,8 +213,8 @@ fn route_msg_to_cidr(msg: &rtnetlink::packet_route::route::RouteMessage) -> Resu
     Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "failed to find destination in message attributes").into())
 }
 
-fn bool_to_ip_version(is_ipv6: bool) -> IpVersion {
-    if is_ipv6 { IpVersion::V6 } else { IpVersion::V4 }
+fn bool_to_ip_family(is_ipv6: bool) -> AddressFamily {
+    if is_ipv6 { AddressFamily::Inet6 } else { AddressFamily::Inet }
 }
 
 fn get_table_id(table_name: String) -> Result<u32> {
@@ -278,7 +273,7 @@ fn parse_rt_tables<P: AsRef<Path>>(path: P) -> Result<HashMap<String, u32>> {
 
 /// Retrieves a route message for the given CIDR and routing table.
 async fn ip_route_get(search_cidr: &IpCidr, table: u32, strict: bool) -> Result<Option<RouteMessage>> {
-    let ip_version = bool_to_ip_version(search_cidr.is_ipv6());
+    let ip_version = bool_to_ip_family(search_cidr.is_ipv6());
     let route_messages = ip_route_show(ip_version, table).await?;
     for msg in route_messages {
         let route_cidr = route_msg_to_cidr(&msg)?;
@@ -289,6 +284,18 @@ async fn ip_route_get(search_cidr: &IpCidr, table: u32, strict: bool) -> Result<
         }
     }
     Ok(None)
+}
+
+async fn ip_route_lookup(destination: IpAddr) -> Result<Option<RouteMessage>> {
+    netlink_do(async |handle| {
+        let prefix_length = if destination.is_ipv4() { 32 } else { 128 };
+        let query = RouteMessageBuilder::<IpAddr>::new()
+            .destination_prefix(destination, prefix_length)
+            .build();
+        let mut routes = handle.route().lookup(query)?.execute();
+        Ok(routes.try_next().await?)
+    })
+    .await
 }
 
 async fn route_exists(route: &IpCidr, table: u32, strict: bool) -> Result<bool> {
@@ -388,7 +395,7 @@ fn setup_resolv_conf(restore: &mut TproxyStateInner) -> Result<()> {
 }
 
 async fn do_bypass_ip(state: &mut TproxyStateInner, ip: &IpCidr) -> Result<bool> {
-    let route_info = ip_route_show(bool_to_ip_version(ip.is_ipv6()), ROUTING_TABLE_MAIN).await?;
+    let route_info = ip_route_show(bool_to_ip_family(ip.is_ipv6()), ROUTING_TABLE_MAIN).await?;
 
     let cidr = *ip;
 
@@ -509,15 +516,15 @@ async fn setup_fwmark_table(state: &mut TproxyStateInner, tproxy_args: &TproxyAr
     let table = get_table_id(tproxy_args.socket_fwmark_table.clone())?;
 
     // sudo ip rule add fwmark "mark" table "table"
-    ip_rule_add(IpVersion::V4, fwmark, table).await?;
-    ip_rule_add(IpVersion::V6, fwmark, table).await?;
+    ip_rule_add(AddressFamily::Inet, fwmark, table).await?;
+    ip_rule_add(AddressFamily::Inet6, fwmark, table).await?;
 
     // Flush the fwmark table. We just claim that table.
-    ip_route_flush(table, IpVersion::V4).await?;
-    ip_route_flush(table, IpVersion::V6).await?;
+    ip_route_flush(table, AddressFamily::Inet).await?;
+    ip_route_flush(table, AddressFamily::Inet6).await?;
 
-    let ipv4_routes = ip_route_show(IpVersion::V4, table).await?;
-    let ipv6_routes = ip_route_show(IpVersion::V6, table).await?;
+    let ipv4_routes = ip_route_show(AddressFamily::Inet, table).await?;
+    let ipv6_routes = ip_route_show(AddressFamily::Inet6, table).await?;
 
     for route in ipv4_routes.iter().chain(ipv6_routes.iter()) {
         let mut cloned_route = route.clone();
@@ -544,12 +551,12 @@ async fn setup_fwmark_table(state: &mut TproxyStateInner, tproxy_args: &TproxyAr
 
     state.restore_socket_fwmark = Vec::from([
         crate::FwmarkRestore {
-            ip_version: IpVersion::V4,
+            ip_version: AddressFamily::Inet,
             fwmark,
             table,
         },
         crate::FwmarkRestore {
-            ip_version: IpVersion::V6,
+            ip_version: AddressFamily::Inet6,
             fwmark,
             table,
         },
@@ -564,7 +571,7 @@ async fn detect_routing_loop(proxy_cidr: &IpCidr, tun_name: &str) -> Result<()> 
     log::debug!("tun ({tun_name}) interface id: {tun_interface_id}");
     let mut routing_loop = false;
 
-    let proxy_route = ip_route_get(proxy_cidr, ROUTING_TABLE_MAIN, false).await?;
+    let proxy_route = ip_route_lookup(proxy_cidr.first_address()).await?;
     if let Some(route) = proxy_route {
         route.attributes.iter().for_each(|nla| {
             if let rtnetlink::packet_route::route::RouteAttribute::Oif(index) = nla {
@@ -729,14 +736,14 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> Result<()> {
             entry.ip_version
         );
 
-        if let Err(_err) = ip_rule_del(entry.ip_version.clone(), entry.fwmark).await {
+        if let Err(_err) = ip_rule_del(entry.ip_version, entry.fwmark).await {
             log::debug!("ip_rule_del error: {_err}");
         }
 
-        if let Err(err) = ip_rule_del(entry.ip_version.clone(), entry.fwmark).await {
+        if let Err(err) = ip_rule_del(entry.ip_version, entry.fwmark).await {
             log::debug!("ip rule del fwmark {} (v: {:?}) error: {err}", entry.fwmark, entry.ip_version);
         }
-        if let Err(err) = ip_route_flush(entry.table, entry.ip_version.clone()).await {
+        if let Err(err) = ip_route_flush(entry.table, entry.ip_version).await {
             log::debug!("ip route flush table {} (v: {:?}) error: {err}", entry.table, entry.ip_version);
         }
     }
@@ -772,4 +779,21 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> Result<()> {
 pub(crate) fn flush_dns_cache() -> Result<()> {
     // do nothing in linux
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_lookup_includes_local_routes() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let loopback_index = runtime.block_on(ip_link_get_index("lo")).unwrap();
+        let route = runtime.block_on(ip_route_lookup(Ipv4Addr::LOCALHOST.into())).unwrap().unwrap();
+
+        assert_eq!(route.header.kind, rtnetlink::packet_route::route::RouteType::Local);
+        assert!(route.attributes.iter().any(|attribute| {
+            matches!(attribute, rtnetlink::packet_route::route::RouteAttribute::Oif(index) if *index == loopback_index)
+        }));
+    }
 }

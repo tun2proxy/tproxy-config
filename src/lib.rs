@@ -70,7 +70,7 @@ pub(crate) fn get_state_file_path() -> std::path::PathBuf {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub(crate) struct FwmarkRestore {
-    pub(crate) ip_version: rtnetlink::IpVersion,
+    pub(crate) ip_version: rtnetlink::packet_route::AddressFamily,
     pub(crate) fwmark: u32,
     pub(crate) table: u32,
 }
