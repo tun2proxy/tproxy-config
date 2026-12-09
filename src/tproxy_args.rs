@@ -17,6 +17,8 @@ pub struct TproxyArgs {
     pub gateway_mode: bool,
     pub socket_fwmark: Option<u32>,
     pub socket_fwmark_table: String,
+    #[serde(default)]
+    pub skip_routing_loop_check: bool,
 }
 
 impl Default for TproxyArgs {
@@ -35,6 +37,7 @@ impl Default for TproxyArgs {
             gateway_mode: false,
             socket_fwmark: None,
             socket_fwmark_table: SOCKET_FWMARK_TABLE.to_string(),
+            skip_routing_loop_check: false,
         }
     }
 }
@@ -106,6 +109,15 @@ impl TproxyArgs {
 
     pub fn socket_fwmark_table(mut self, socket_fwmark_table: &str) -> Self {
         self.socket_fwmark_table = socket_fwmark_table.to_string();
+        self
+    }
+
+    /// Skip checking whether the proxy route points back to the TUN device.
+    ///
+    /// Use this when proxy connections do not rely on the configured routing
+    /// table, such as when they are provided by transferred sockets.
+    pub fn skip_routing_loop_check(mut self, skip: bool) -> Self {
+        self.skip_routing_loop_check = skip;
         self
     }
 }
