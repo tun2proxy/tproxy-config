@@ -672,7 +672,9 @@ pub(crate) async fn _tproxy_setup_inner(tproxy_args: &TproxyArgs, state: &mut Tp
 
     setup_resolv_conf(state)?;
 
-    detect_routing_loop(&proxy_cidr, tun_name).await?;
+    if !tproxy_args.skip_routing_loop_check {
+        detect_routing_loop(&proxy_cidr, tun_name).await?;
+    }
 
     Ok(())
 }
