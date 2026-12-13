@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::str::FromStr;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufRead;
 use std::path::Path;
@@ -113,6 +113,25 @@ async fn ip_link_del(dev: &str) -> Result<()> {
     netlink_do(async |handle| Ok(handle.link().del_ifindex(index).execute().await?)).await
 }
 
+fn route_priority(route: &RouteMessage) -> u32 {
+    route
+        .attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            rtnetlink::packet_route::route::RouteAttribute::Priority(priority) => Some(*priority),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn compare_routes(entry1: &RouteMessage, entry2: &RouteMessage) -> std::cmp::Ordering {
+    entry2
+        .header
+        .destination_prefix_length
+        .cmp(&entry1.header.destination_prefix_length)
+        .then_with(|| route_priority(entry1).cmp(&route_priority(entry2)))
+}
+
 async fn ip_route_show(ip_family: AddressFamily, table: u32) -> Result<Vec<RouteMessage>> {
     netlink_do(async |handle| {
         let mut routes = handle.route().dump().match_family(ip_family).match_table(table).execute();
@@ -121,69 +140,64 @@ async fn ip_route_show(ip_family: AddressFamily, table: u32) -> Result<Vec<Route
             route_messages.push(route);
         }
 
-        // Sort routes by prefix length, the most specific route comes first.
-        route_messages.sort_by(|entry1: &RouteMessage, entry2: &RouteMessage| {
-            // If the prefix lengths are equal, we compare the priority of the routes.
-
-            let mut prio1 = 0;
-            let mut prio2 = 0;
-
-            for nla in &entry1.attributes {
-                if let rtnetlink::packet_route::route::RouteAttribute::Priority(prio) = nla {
-                    prio1 = *prio
-                }
-            }
-
-            for nla in &entry1.attributes {
-                if let rtnetlink::packet_route::route::RouteAttribute::Priority(prio) = nla {
-                    prio2 = *prio
-                }
-            }
-
-            let prio_cmp = prio1.cmp(&prio2);
-            if prio_cmp != std::cmp::Ordering::Equal {
-                return prio_cmp;
-            }
-
-            entry2
-                .header
-                .destination_prefix_length
-                .cmp(&entry1.header.destination_prefix_length)
-        });
+        route_messages.sort_by(compare_routes);
 
         Ok(route_messages)
     })
     .await
 }
 
-async fn ip_rule_add(ip_family: AddressFamily, fwmark: u32, table: u32) -> Result<()> {
+fn find_free_rule_priority(used_priorities: &HashSet<u32>) -> Option<u32> {
+    (32760_u32..=32765).find(|priority| !used_priorities.contains(priority))
+}
+
+async fn ip_rule_add(ip_family: AddressFamily, fwmark: u32, table: u32) -> Result<rtnetlink::packet_route::rule::RuleMessage> {
     netlink_do(async |handle| {
-        if ip_family == AddressFamily::Inet6 {
-            let rule = RuleMessageBuilder::<Ipv6Addr>::new().fw_mark(fwmark).table_id(table).build();
-            Ok(handle.rule().add(rule).execute().await?)
-        } else {
-            let rule = RuleMessageBuilder::<Ipv4Addr>::new().fw_mark(fwmark).table_id(table).build();
-            Ok(handle.rule().add(rule).execute().await?)
+        for _ in 0..16 {
+            let mut used_priorities = HashSet::new();
+            let mut rules = handle.rule().dump().match_family(ip_family).execute();
+            while let Some(rule) = rules.try_next().await? {
+                if let Some(priority) = rule.attributes.iter().find_map(|attribute| {
+                    if let rtnetlink::packet_route::rule::RuleAttribute::Priority(value) = attribute {
+                        Some(*value)
+                    } else {
+                        None
+                    }
+                }) {
+                    used_priorities.insert(priority);
+                }
+            }
+            let priority =
+                find_free_rule_priority(&used_priorities).ok_or_else(|| std::io::Error::other("no free routing rule priority"))?;
+            let rule = if ip_family == AddressFamily::Inet6 {
+                RuleMessageBuilder::<Ipv6Addr>::new()
+                    .priority(priority)
+                    .fw_mark(fwmark)
+                    .table_id(table)
+                    .build()
+            } else {
+                RuleMessageBuilder::<Ipv4Addr>::new()
+                    .priority(priority)
+                    .fw_mark(fwmark)
+                    .table_id(table)
+                    .build()
+            };
+            match handle.rule().add(rule.clone()).execute().await {
+                Ok(()) => return Ok(rule),
+                Err(error) if is_route_already_exists(&error) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
+        Err(std::io::Error::other("routing rule priority remained occupied after retries").into())
     })
     .await
 }
 
-async fn ip_rule_del(ip_family: AddressFamily, fwmark: u32) -> Result<()> {
-    netlink_do(async |handle| {
-        let mut rules = handle.rule().dump().match_family(ip_family).execute();
-        while let Some(rule) = rules.try_next().await? {
-            if rule.attributes.iter().any(|nla| {
-                if let rtnetlink::packet_route::rule::RuleAttribute::FwMark(mark) = nla {
-                    *mark == fwmark
-                } else {
-                    false
-                }
-            }) {
-                return Ok(handle.rule().del(rule).execute().await?);
-            }
-        }
-        Ok(())
+async fn ip_rule_del(target: &rtnetlink::packet_route::rule::RuleMessage) -> Result<()> {
+    netlink_do(async |handle| match handle.rule().del(target.clone()).execute().await {
+        Ok(()) => Ok(()),
+        Err(rtnetlink::Error::NetlinkError(error)) if error.code == -(nix::errno::Errno::ENOENT as i32) => Ok(()),
+        Err(error) => Err(error.into()),
     })
     .await
 }
@@ -222,9 +236,17 @@ fn get_table_id(table_name: String) -> Result<u32> {
         return Ok(table_id);
     }
 
+    match table_name.as_str() {
+        "default" => return Ok(253),
+        "main" => return Ok(254),
+        "local" => return Ok(255),
+        _ => {}
+    }
+
     for path in ["/etc/iproute2/rt_tables", "/usr/share/iproute2/rt_tables"] {
-        let rt_tables = parse_rt_tables(String::from(path))?;
-        if let Some(&id) = rt_tables.get(&table_name) {
+        if let Ok(rt_tables) = parse_rt_tables(String::from(path))
+            && let Some(&id) = rt_tables.get(&table_name)
+        {
             return Ok(id);
         }
     }
@@ -273,17 +295,22 @@ fn parse_rt_tables<P: AsRef<Path>>(path: P) -> Result<HashMap<String, u32>> {
 
 /// Retrieves a route message for the given CIDR and routing table.
 async fn ip_route_get(search_cidr: &IpCidr, table: u32, strict: bool) -> Result<Option<RouteMessage>> {
+    Ok(ip_route_get_all(search_cidr, table, strict).await?.into_iter().next())
+}
+
+async fn ip_route_get_all(search_cidr: &IpCidr, table: u32, strict: bool) -> Result<Vec<RouteMessage>> {
     let ip_version = bool_to_ip_family(search_cidr.is_ipv6());
     let route_messages = ip_route_show(ip_version, table).await?;
+    let mut matching_routes = Vec::new();
     for msg in route_messages {
         let route_cidr = route_msg_to_cidr(&msg)?;
         if strict && route_cidr == *search_cidr
             || !strict && route_cidr.contains(&search_cidr.first_address()) && route_cidr.contains(&search_cidr.last_address())
         {
-            return Ok(Some(msg));
+            matching_routes.push(msg);
         }
     }
-    Ok(None)
+    Ok(matching_routes)
 }
 
 async fn ip_route_lookup(destination: IpAddr) -> Result<Option<RouteMessage>> {
@@ -296,6 +323,27 @@ async fn ip_route_lookup(destination: IpAddr) -> Result<Option<RouteMessage>> {
         Ok(routes.try_next().await?)
     })
     .await
+}
+
+fn is_route_already_exists(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    if let Some(rtnetlink::Error::NetlinkError(error)) = error.downcast_ref::<rtnetlink::Error>() {
+        return error.code == -(nix::errno::Errno::EEXIST as i32);
+    }
+    if let Some(io_error) = error.downcast_ref::<std::io::Error>() {
+        return io_error.kind() == std::io::ErrorKind::AlreadyExists;
+    }
+    false
+}
+
+fn validate_fwmark_table(table: u32) -> Result<()> {
+    if matches!(table, 0 | 253 | 254 | 255) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("routing table {table} is reserved and cannot be used for socket fwmark routing"),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 async fn route_exists(route: &IpCidr, table: u32, strict: bool) -> Result<bool> {
@@ -442,10 +490,10 @@ async fn do_bypass_ip(state: &mut TproxyStateInner, ip: &IpCidr) -> Result<bool>
         let mut route_exists = false;
 
         if let Err(err) = &result {
-            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                route_exists = io_err.kind() == std::io::ErrorKind::AlreadyExists;
+            route_exists = is_route_already_exists(err.as_ref());
+            if !route_exists {
+                result?;
             }
-            result?;
         }
 
         if !route_exists {
@@ -514,17 +562,51 @@ async fn setup_fwmark_table(state: &mut TproxyStateInner, tproxy_args: &TproxyAr
     };
 
     let table = get_table_id(tproxy_args.socket_fwmark_table.clone())?;
+    validate_fwmark_table(table)?;
+
+    let restore_ipv4_routes = ip_route_show(AddressFamily::Inet, table).await?;
+    let restore_ipv6_routes = ip_route_show(AddressFamily::Inet6, table).await?;
+    let ipv4_routes = ip_route_show(AddressFamily::Inet, ROUTING_TABLE_MAIN).await?;
+    let ipv6_routes = ip_route_show(AddressFamily::Inet6, ROUTING_TABLE_MAIN).await?;
 
     // sudo ip rule add fwmark "mark" table "table"
-    ip_rule_add(AddressFamily::Inet, fwmark, table).await?;
-    ip_rule_add(AddressFamily::Inet6, fwmark, table).await?;
+    let ipv4_rule = ip_rule_add(AddressFamily::Inet, fwmark, table).await?;
+    state.restore_socket_fwmark.push(crate::FwmarkRestore {
+        ip_version: AddressFamily::Inet,
+        fwmark,
+        table,
+        rule: ipv4_rule,
+        restore_routes: restore_ipv4_routes,
+        route_table_modified: false,
+    });
 
-    // Flush the fwmark table. We just claim that table.
+    let ipv6_rule = ip_rule_add(AddressFamily::Inet6, fwmark, table).await?;
+    state.restore_socket_fwmark.push(crate::FwmarkRestore {
+        ip_version: AddressFamily::Inet6,
+        fwmark,
+        table,
+        rule: ipv6_rule,
+        restore_routes: restore_ipv6_routes,
+        route_table_modified: false,
+    });
+
+    // Preserve routes already in the requested table, then claim it with
+    // snapshots of the main table.
+    let ipv4_restore = state
+        .restore_socket_fwmark
+        .iter_mut()
+        .find(|entry| entry.ip_version == AddressFamily::Inet && entry.table == table)
+        .ok_or_else(|| std::io::Error::other("missing IPv4 fwmark restore state"))?;
+    ipv4_restore.route_table_modified = true;
     ip_route_flush(table, AddressFamily::Inet).await?;
-    ip_route_flush(table, AddressFamily::Inet6).await?;
 
-    let ipv4_routes = ip_route_show(AddressFamily::Inet, table).await?;
-    let ipv6_routes = ip_route_show(AddressFamily::Inet6, table).await?;
+    let ipv6_restore = state
+        .restore_socket_fwmark
+        .iter_mut()
+        .find(|entry| entry.ip_version == AddressFamily::Inet6 && entry.table == table)
+        .ok_or_else(|| std::io::Error::other("missing IPv6 fwmark restore state"))?;
+    ipv6_restore.route_table_modified = true;
+    ip_route_flush(table, AddressFamily::Inet6).await?;
 
     for route in ipv4_routes.iter().chain(ipv6_routes.iter()) {
         let mut cloned_route = route.clone();
@@ -546,21 +628,9 @@ async fn setup_fwmark_table(state: &mut TproxyStateInner, tproxy_args: &TproxyAr
                 .push(rtnetlink::packet_route::route::RouteAttribute::Table(table));
         }
 
-        ip_route_add_msg(route).await?;
+        ip_route_add_msg(&cloned_route).await?;
     }
 
-    state.restore_socket_fwmark = Vec::from([
-        crate::FwmarkRestore {
-            ip_version: AddressFamily::Inet,
-            fwmark,
-            table,
-        },
-        crate::FwmarkRestore {
-            ip_version: AddressFamily::Inet6,
-            fwmark,
-            table,
-        },
-    ]);
     log::debug!("restore socket fwmark: {:?}", state.restore_socket_fwmark);
 
     Ok(())
@@ -634,13 +704,13 @@ pub(crate) async fn _tproxy_setup_inner(tproxy_args: &TproxyArgs, state: &mut Tp
     } else {
         // If IPv4 is not enabled, we do not want IPv4 traffic to bypass the proxy if a route
         // already exists.
-        let default_route = ip_route_get(&IPV4_DEFAULT_ROUTE, ROUTING_TABLE_MAIN, true).await?;
-
-        if let Some(msg) = default_route {
-            ip_route_del_msg(&msg).await?;
-            state.restore_routes.push(msg.clone());
-        } else {
+        let default_routes = ip_route_get_all(&IPV4_DEFAULT_ROUTE, ROUTING_TABLE_MAIN, true).await?;
+        if default_routes.is_empty() {
             log::debug!("no IPv4 default route found");
+        }
+        for msg in default_routes {
+            ip_route_del_msg(&msg).await?;
+            state.restore_routes.push(msg);
         }
     }
 
@@ -660,13 +730,13 @@ pub(crate) async fn _tproxy_setup_inner(tproxy_args: &TproxyArgs, state: &mut Tp
     } else {
         // If IPv6 is not enabled, we do not want IPv6 traffic to bypass the proxy if a route
         // already exists.
-        let default_route = ip_route_get(&IPV6_DEFAULT_ROUTE, ROUTING_TABLE_MAIN, true).await?;
-
-        if let Some(msg) = default_route {
-            ip_route_del_msg(&msg).await?;
-            state.restore_routes.push(msg.clone());
-        } else {
+        let default_routes = ip_route_get_all(&IPV6_DEFAULT_ROUTE, ROUTING_TABLE_MAIN, true).await?;
+        if default_routes.is_empty() {
             log::debug!("no IPv6 default route found");
+        }
+        for msg in default_routes {
+            ip_route_del_msg(&msg).await?;
+            state.restore_routes.push(msg);
         }
     }
 
@@ -698,7 +768,6 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> Result<()> {
         return Ok(());
     }
 
-    state.tproxy_removed_done = true;
     let tproxy_args = state
         .tproxy_args
         .as_ref()
@@ -728,7 +797,8 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> Result<()> {
         }
     }
 
-    for entry in &state.restore_socket_fwmark {
+    let mut fwmark_cleanup_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+    for entry in &mut state.restore_socket_fwmark {
         log::debug!(
             "restore socket fwmark: ip rule del {} table {} (v: {:?})",
             entry.fwmark,
@@ -736,15 +806,38 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> Result<()> {
             entry.ip_version
         );
 
-        if let Err(_err) = ip_rule_del(entry.ip_version, entry.fwmark).await {
-            log::debug!("ip_rule_del error: {_err}");
+        if let Err(err) = ip_rule_del(&entry.rule).await {
+            log::debug!("ip rule del fwmark {} (v: {:?}) error: {err}", entry.fwmark, entry.ip_version);
+            if fwmark_cleanup_error.is_none() {
+                fwmark_cleanup_error = Some(err);
+            }
         }
 
-        if let Err(err) = ip_rule_del(entry.ip_version, entry.fwmark).await {
-            log::debug!("ip rule del fwmark {} (v: {:?}) error: {err}", entry.fwmark, entry.ip_version);
-        }
-        if let Err(err) = ip_route_flush(entry.table, entry.ip_version).await {
-            log::debug!("ip route flush table {} (v: {:?}) error: {err}", entry.table, entry.ip_version);
+        if entry.route_table_modified {
+            let mut restored = match ip_route_flush(entry.table, entry.ip_version).await {
+                Ok(()) => true,
+                Err(err) => {
+                    log::debug!("ip route flush table {} (v: {:?}) error: {err}", entry.table, entry.ip_version);
+                    if fwmark_cleanup_error.is_none() {
+                        fwmark_cleanup_error = Some(err);
+                    }
+                    false
+                }
+            };
+            for route in &entry.restore_routes {
+                if let Err(err) = ip_route_add_msg(route).await
+                    && !is_route_already_exists(err.as_ref())
+                {
+                    log::debug!("restoring fwmark table route {route:?} error: {err}");
+                    if fwmark_cleanup_error.is_none() {
+                        fwmark_cleanup_error = Some(err);
+                    }
+                    restored = false;
+                }
+            }
+            if restored {
+                entry.route_table_modified = false;
+            }
         }
     }
 
@@ -773,6 +866,10 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> Result<()> {
 
     flush_dns_cache()?;
 
+    if let Some(err) = fwmark_cleanup_error {
+        return Err(err);
+    }
+    state.tproxy_removed_done = true;
     Ok(())
 }
 
@@ -784,6 +881,73 @@ pub(crate) fn flush_dns_cache() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_free_rule_priority_without_reusing_existing_values() {
+        let used = HashSet::from([32760, 32761, 32762]);
+        assert_eq!(find_free_rule_priority(&used), Some(32763));
+    }
+
+    #[test]
+    fn reports_when_no_priority_before_main_rule_is_free() {
+        let used = (32760..=32765).collect::<HashSet<_>>();
+        assert_eq!(find_free_rule_priority(&used), None);
+    }
+
+    #[test]
+    fn route_priority_reads_each_route_attribute() {
+        let mut first = RouteMessage::default();
+        first.attributes.push(rtnetlink::packet_route::route::RouteAttribute::Priority(100));
+        let mut second = RouteMessage::default();
+        second.attributes.push(rtnetlink::packet_route::route::RouteAttribute::Priority(50));
+
+        assert_eq!(route_priority(&first), 100);
+        assert_eq!(route_priority(&second), 50);
+        assert!(route_priority(&second) < route_priority(&first));
+    }
+
+    #[test]
+    fn route_sort_prefers_longest_prefix_before_priority() {
+        let mut default = RouteMessage::default();
+        default.header.destination_prefix_length = 0;
+        default.attributes.push(rtnetlink::packet_route::route::RouteAttribute::Priority(1));
+        let mut specific = RouteMessage::default();
+        specific.header.destination_prefix_length = 8;
+        specific
+            .attributes
+            .push(rtnetlink::packet_route::route::RouteAttribute::Priority(100));
+
+        let mut routes = [default, specific];
+        routes.sort_by(compare_routes);
+
+        assert_eq!(routes[0].header.destination_prefix_length, 8);
+    }
+
+    #[test]
+    fn rejects_reserved_fwmark_tables() {
+        for table in [0, 253, 254, 255] {
+            assert!(validate_fwmark_table(table).is_err());
+        }
+        assert!(validate_fwmark_table(100).is_ok());
+    }
+
+    #[test]
+    fn resolves_builtin_routing_table_names() {
+        assert_eq!(get_table_id("default".to_string()).unwrap(), 253);
+        assert_eq!(get_table_id("main".to_string()).unwrap(), 254);
+        assert_eq!(get_table_id("local".to_string()).unwrap(), 255);
+    }
+
+    #[test]
+    fn route_exists_error_recognizes_netlink_eexist() {
+        let error = rtnetlink::Error::NetlinkError(rtnetlink::packet_core::ErrorMessage::new(
+            -(nix::errno::Errno::EEXIST as i32),
+            Vec::new(),
+            Vec::new(),
+        ));
+
+        assert!(is_route_already_exists(&error));
+    }
 
     #[test]
     fn route_lookup_includes_local_routes() {

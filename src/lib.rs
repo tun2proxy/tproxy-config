@@ -73,6 +73,9 @@ pub(crate) struct FwmarkRestore {
     pub(crate) ip_version: rtnetlink::packet_route::AddressFamily,
     pub(crate) fwmark: u32,
     pub(crate) table: u32,
+    pub(crate) rule: rtnetlink::packet_route::rule::RuleMessage,
+    pub(crate) restore_routes: Vec<RouteMessage>,
+    pub(crate) route_table_modified: bool,
 }
 
 #[allow(dead_code)]
