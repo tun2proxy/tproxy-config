@@ -14,7 +14,19 @@ use system_configuration::{
 };
 
 use crate::{ETC_RESOLV_CONF_FILE, TproxyArgs, TproxyStateInner, run_command};
-use std::{net::IpAddr, str::FromStr};
+use std::{
+    net::{IpAddr, Ipv6Addr},
+    str::FromStr,
+};
+
+/// The two halves of the IPv6 address space. Being more specific than the default route, they take
+/// precedence over it. The default route itself is left alone because macOS manages it according to
+/// router advertisements and would put it back if it were replaced.
+const IPV6_SPACE: [&str; 2] = ["::/1", "8000::/1"];
+
+/// IPv6 address of the TUN interface, from a random unique local prefix (RFC 4193).
+/// macOS rejects IPv6 routes through an interface without an IPv6 address.
+const TUN_IPV6: &str = "fd3b:6c0e:91d4::33";
 
 pub(crate) async fn _tproxy_setup(tproxy_args: &TproxyArgs) -> std::io::Result<TproxyStateInner> {
     flush_dns_cache()?;
@@ -22,6 +34,7 @@ pub(crate) async fn _tproxy_setup(tproxy_args: &TproxyArgs) -> std::io::Result<T
     // 0. Save the original gateway and scope
     let (original_gateway_0, orig_gw_iface, service_id, orig_iface_name) = get_default_iface_params()?;
     let original_gateway = original_gateway_0.to_string();
+    let original_ipv6_gateway = get_ipv6_gateway();
 
     let tun_ip = tproxy_args.tun_ip.to_string();
     let tun_netmask = tproxy_args.tun_netmask.to_string();
@@ -35,6 +48,25 @@ pub(crate) async fn _tproxy_setup(tproxy_args: &TproxyArgs) -> std::io::Result<T
     let args = &[&tproxy_args.tun_name, &tun_ip, &tun_gateway, "netmask", &tun_netmask];
     run_command("ifconfig", args)?;
 
+    // ifconfig tun_name inet6 fd3b:6c0e:91d4::33 prefixlen 128
+    // route add -inet6 ::/1 -interface tun_name
+    // route add -inet6 8000::/1 -interface tun_name
+    if tproxy_args.ipv6_default_route {
+        let tun_name = &tproxy_args.tun_name;
+        run_command("ifconfig", &[tun_name, "inet6", TUN_IPV6, "prefixlen", "128"])?;
+        for half in IPV6_SPACE {
+            run_command("route", &["add", "-inet6", half, "-interface", tun_name])?;
+        }
+
+        // Sockets bound to the original interface need a scoped route, as for IPv4 below.
+        // route delete -inet6 default -ifscope ipv6_gw_scope
+        // route add -inet6 default ipv6_gateway -ifscope ipv6_gw_scope
+        if let Some((gateway, scope)) = &original_ipv6_gateway {
+            run_command("route", &["delete", "-inet6", "default", "-ifscope", scope])?;
+            run_command("route", &["add", "-inet6", "default", gateway, "-ifscope", scope])?;
+        }
+    }
+
     // route delete default
     // route delete default -ifscope original_gw_scope
     // route add default tun_gateway
@@ -46,14 +78,14 @@ pub(crate) async fn _tproxy_setup(tproxy_args: &TproxyArgs) -> std::io::Result<T
 
     // Route the bypass ip to the original gateway
     // Command: `sudo route add bypass_ip/32 original_gateway`
-    for bypass_ip in tproxy_args.bypass_ips.iter() {
-        let args = &["add", &bypass_ip.to_string(), &original_gateway];
-        run_command("route", args)?;
-    }
-    if tproxy_args.bypass_ips.is_empty() && !crate::is_private_ip(tproxy_args.proxy_addr.ip()) {
-        let bypass_ip = IpCidr::new_host(tproxy_args.proxy_addr.ip());
-        let args = &["add", &bypass_ip.to_string(), &original_gateway];
-        run_command("route", args)?;
+    for bypass_ip in get_bypass_ips(tproxy_args) {
+        if bypass_ip.is_ipv4() {
+            run_command("route", &["add", &bypass_ip.to_string(), &original_gateway])?;
+        } else if let Some((gateway, _)) = &original_ipv6_gateway {
+            run_command("route", &["add", "-inet6", &bypass_ip.to_string(), gateway])?;
+        } else {
+            log::warn!("no IPv6 gateway found, not adding a bypass route for {bypass_ip}");
+        }
     }
 
     /*
@@ -97,6 +129,7 @@ pub(crate) async fn _tproxy_setup(tproxy_args: &TproxyArgs) -> std::io::Result<T
         original_dns_servers: None,
         gateway: Some(original_gateway_0),
         gw_scope: Some(orig_gw_iface),
+        ipv6_gw_scope: original_ipv6_gateway.map(|(_, scope)| scope),
         umount_resolvconf: false,
         restore_resolvconf_content,
         tproxy_removed_done: false,
@@ -137,14 +170,28 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> std::io::Res
     let tproxy_args = state.tproxy_args.as_ref().ok_or(err)?;
 
     // Command: `sudo route delete bypass_ip/24`
-    for bypass_ip in tproxy_args.bypass_ips.iter() {
-        let args = &["delete", &bypass_ip.to_string()];
-        run_command("route", args)?;
+    for bypass_ip in get_bypass_ips(tproxy_args) {
+        if bypass_ip.is_ipv4() {
+            run_command("route", &["delete", &bypass_ip.to_string()])?;
+        } else {
+            run_command("route", &["delete", "-inet6", &bypass_ip.to_string()])?;
+        }
     }
-    if tproxy_args.bypass_ips.is_empty() && !crate::is_private_ip(tproxy_args.proxy_addr.ip()) {
-        let bypass_ip = IpCidr::new_host(tproxy_args.proxy_addr.ip());
-        let args = &["delete", &bypass_ip.to_string()];
-        run_command("route", args)?;
+
+    // route delete -inet6 ::/1 -interface tun_name
+    // route delete -inet6 8000::/1 -interface tun_name
+    // route delete -inet6 default -ifscope ipv6_gw_scope
+    if tproxy_args.ipv6_default_route {
+        for half in IPV6_SPACE {
+            if let Err(err) = run_command("route", &["delete", "-inet6", half, "-interface", &tproxy_args.tun_name]) {
+                log::debug!("{err}");
+            }
+        }
+        if let Some(scope) = &state.ipv6_gw_scope
+            && let Err(err) = run_command("route", &["delete", "-inet6", "default", "-ifscope", scope])
+        {
+            log::debug!("{err}");
+        }
     }
 
     // route delete default
@@ -171,6 +218,28 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> std::io::Res
     flush_dns_cache()?;
 
     Ok(())
+}
+
+/// The destinations which must not be routed through the TUN interface.
+fn get_bypass_ips(tproxy_args: &TproxyArgs) -> Vec<IpCidr> {
+    let proxy_ip = tproxy_args.proxy_addr.ip();
+    if tproxy_args.bypass_ips.is_empty() && !crate::is_private_ip(proxy_ip) {
+        return vec![IpCidr::new_host(proxy_ip)];
+    }
+    tproxy_args.bypass_ips.clone()
+}
+
+/// Get the gateway of the IPv6 default route, as expected by the `route` command (e.g. `fe80::1%en0`),
+/// and its interface. Returns `None` if the network does not provide IPv6.
+fn get_ipv6_gateway() -> Option<(String, String)> {
+    let store = SCDynamicStoreBuilder::new("tproxy-config get IPv6 gateway").build()?;
+    let dict = store.get("State:/Network/Global/IPv6")?.downcast::<CFDictionary>()?;
+    let mut gateway = get_cf_dict_entry::<CFString>(&dict, "Router".into())?.to_string();
+    let interface = get_cf_dict_entry::<CFString>(&dict, "PrimaryInterface".into())?.to_string();
+    if gateway.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_unicast_link_local()) {
+        gateway = format!("{gateway}%{interface}");
+    }
+    Some((gateway, interface))
 }
 
 fn get_cf_dict_entry<T>(dict: &CFDictionary, key: CFString) -> Option<T>

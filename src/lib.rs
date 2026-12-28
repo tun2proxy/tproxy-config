@@ -129,6 +129,8 @@ pub(crate) struct TproxyStateInner {
     pub(crate) default_service_dns: Option<Vec<IpAddr>>,
     #[cfg(target_os = "macos")]
     pub(crate) orig_iface_name: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub(crate) ipv6_gw_scope: Option<String>,
 }
 
 #[allow(dead_code)]
