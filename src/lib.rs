@@ -97,6 +97,8 @@ pub(crate) struct TproxyStateInner {
     #[cfg(target_os = "linux")]
     pub(crate) remove_routes: Vec<RouteMessage>,
     #[cfg(target_os = "linux")]
+    pub(crate) remove_resolvconf: Option<std::path::PathBuf>,
+    #[cfg(target_os = "linux")]
     pub(crate) restore_gateway_mode: Option<Vec<String>>,
     #[cfg(target_os = "linux")]
     pub(crate) restore_ip_forwarding: bool,

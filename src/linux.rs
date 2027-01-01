@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufRead;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rtnetlink::packet_route::AddressFamily;
 use rtnetlink::packet_route::route::RouteMessage;
@@ -394,8 +394,24 @@ fn configure_ip_forwarding(ipv6: bool, enable: bool) -> Result<()> {
     Ok(())
 }
 
+/// Creates an empty file if the path does not exist and returns the path of the new file. If the
+/// path is a dangling symlink, this is the path of its target.
+fn create_if_missing(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    if path.try_exists()? {
+        return Ok(None);
+    }
+    let file = File::options().write(true).create(true).truncate(false).open(path)?;
+    // Do not depend on the umask, as all users need to be able to read the file.
+    file.set_permissions(Permissions::from_mode(0o644))?;
+    path.canonicalize().map(Some)
+}
+
 fn setup_resolv_conf(restore: &mut TproxyStateInner) -> Result<()> {
     let tun_gateway = restore.tproxy_args.as_ref().map(|args| args.tun_gateway);
+    // The file may not exist, e.g. if the machine has no network interface but the tun device.
+    // However, it is needed as a mount point and for writing to it directly.
+    restore.remove_resolvconf = create_if_missing(ETC_RESOLV_CONF_FILE.as_ref())
+        .map_err(|err| std::io::Error::new(err.kind(), format!("failed to create {ETC_RESOLV_CONF_FILE}: {err}")))?;
     // We use a mount here because software like NetworkManager is known to fiddle with the
     // resolv.conf file and restore it to its original state.
     // Example: https://stackoverflow.com/q/51784208
@@ -866,6 +882,13 @@ pub(crate) async fn _tproxy_remove(state: &mut TproxyStateInner) -> Result<()> {
         fs::write(ETC_RESOLV_CONF_FILE, data)?;
     }
 
+    if let Some(path) = state.remove_resolvconf.take() {
+        log::debug!("removing {}", path.display());
+        if let Err(err) = fs::remove_file(&path) {
+            log::debug!("removing {} error: {err}", path.display());
+        }
+    }
+
     flush_dns_cache()?;
 
     if let Some(err) = fwmark_cleanup_error {
@@ -938,6 +961,32 @@ mod tests {
         assert_eq!(get_table_id("default".to_string()).unwrap(), 253);
         assert_eq!(get_table_id("main".to_string()).unwrap(), 254);
         assert_eq!(get_table_id("local".to_string()).unwrap(), 255);
+    }
+
+    #[test]
+    fn creates_only_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("resolv.conf");
+
+        assert_eq!(create_if_missing(&path).unwrap().as_ref(), Some(&path));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+
+        fs::write(&path, "nameserver 192.0.2.1\n").unwrap();
+        assert_eq!(create_if_missing(&path).unwrap(), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "nameserver 192.0.2.1\n");
+    }
+
+    #[test]
+    fn creates_the_target_of_a_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().canonicalize().unwrap().join("target");
+        let link = dir.path().join("resolv.conf");
+        std::os::unix::fs::symlink("target", &link).unwrap();
+
+        // The symlink is not what has been created, so it must not be what is removed afterwards.
+        assert_eq!(create_if_missing(&link).unwrap(), Some(target));
+        assert!(link.is_symlink());
+        assert_eq!(create_if_missing(&link).unwrap(), None);
     }
 
     #[test]
