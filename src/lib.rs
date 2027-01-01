@@ -41,10 +41,29 @@ pub const SOCKET_FWMARK_TABLE: &str = "100";
 pub(crate) const ETC_RESOLV_CONF_FILE: &str = "/etc/resolv.conf";
 
 #[allow(dead_code)]
-pub(crate) fn run_command(command: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
+#[doc(hidden)]
+pub fn run_command(command: &str, args: &[&str]) -> std::io::Result<Vec<u8>> {
+    _run_command(command, args, true)
+}
+
+#[allow(dead_code)]
+#[doc(hidden)]
+pub fn _run_command(command: &str, args: &[&str], _hide_console: bool) -> std::io::Result<Vec<u8>> {
     let full_cmd = format!("{} {}", command, args.join(" "));
     log::trace!("Running command: \"{full_cmd}\"...");
-    let out = match std::process::Command::new(command).args(args).output() {
+    let mut cmd = std::process::Command::new(command);
+    cmd.args(args);
+
+    #[cfg(target_os = "windows")]
+    if _hide_console {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        // CREATE_NO_WINDOW: Do not create or show a console window for the child process.
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = match cmd.output() {
         Ok(out) => out,
         Err(e) => {
             log::trace!("Run command: \"{full_cmd}\" failed with: {e}");

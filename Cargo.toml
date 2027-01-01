@@ -52,3 +52,9 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_LibraryLoader",
     "Win32_Security_WinTrust",
 ] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+] }
